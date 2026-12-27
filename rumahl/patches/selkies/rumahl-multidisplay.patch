@@ -1,0 +1,2184 @@
+diff --git a/addons/base/Dockerfile b/addons/base/Dockerfile
+index 307d4e6..fc442f6 100644
+--- a/addons/base/Dockerfile
++++ b/addons/base/Dockerfile
+@@ -66,7 +66,7 @@ ARG BUNDLE="bundle-from-source"
+ FROM node:26-alpine AS web
+ WORKDIR /build
+ COPY Cargo.toml ./
+-COPY scripts/ci/build-web.sh ./scripts/ci/
++COPY scripts/ci/build-web.sh scripts/ci/fetch.sh ./scripts/ci/
+ COPY web/selkies-web-core ./web/selkies-web-core
+ COPY web/selkies-dashboard ./web/selkies-dashboard
+ COPY web/universal-touch-gamepad ./web/universal-touch-gamepad
+@@ -80,6 +80,7 @@ FROM toolchain-${TARGETARCH} AS bundle-build
+ ARG SELKIES_VERSION=""
+ WORKDIR /repo
+ COPY Cargo.toml Cargo.lock pyproject.toml README.md LICENSE ./
++COPY scripts/ci/fetch.sh ./scripts/ci/
+ COPY crates ./crates
+ COPY infra ./infra
+ COPY addons/base/patches ./addons/base/patches
+diff --git a/crates/pixelflux/src/lib.rs b/crates/pixelflux/src/lib.rs
+index c6109a1..eddf3a7 100644
+--- a/crates/pixelflux/src/lib.rs
++++ b/crates/pixelflux/src/lib.rs
+@@ -6235,20 +6235,6 @@ fn create_output_on(
+     }
+     // Host-capture mode: displays map onto host outputs by rank, so an output beyond
+     // the host's count would exist but never receive a frame. Refuse it instead.
+-    if let Some(host) = state.host.as_ref() {
+-        let capacity = host.output_count();
+-        let screens = state
+-            .output_nodes
+-            .iter()
+-            .filter(|n| n.owner.is_none())
+-            .count();
+-        if screens >= capacity {
+-            eprintln!(
+-                "[Wayland] CreateOutput {id}: rejected, the host compositor has {capacity} output(s) and all are backing displays."
+-            );
+-            return false;
+-        }
+-    }
+     let logical_size = (
+         (f64::from(width) / scale).round() as i32,
+         (f64::from(height) / scale).round() as i32,
+diff --git a/crates/pixelflux/src/wayland/host.rs b/crates/pixelflux/src/wayland/host.rs
+index 78fabf4..c9f45fa 100644
+--- a/crates/pixelflux/src/wayland/host.rs
++++ b/crates/pixelflux/src/wayland/host.rs
+@@ -581,6 +581,18 @@ struct CtrlState {
+ /// Natural sort key for an output name: text prefix plus trailing number, so
+ /// HEADLESS-2 orders before HEADLESS-10. Unnamed outputs keep registry order
+ /// after every named one.
++/// Record the size an output really produced, for the session's host-size reads.
++fn note_seen_size(seen: &Mutex<Vec<(i32, i32)>>, index: usize, width: i32, height: i32) {
++    if width <= 0 || height <= 0 {
++        return;
++    }
++    let mut sizes = seen.lock().unwrap();
++    if sizes.len() <= index {
++        sizes.resize(index + 1, (0, 0));
++    }
++    sizes[index] = (width, height);
++}
++
+ fn output_order_key(name: Option<&String>, registry_idx: usize) -> (bool, String, u64, usize) {
+     match name {
+         Some(n) => {
+@@ -1223,6 +1235,11 @@ pub struct HostSession {
+     /// Rank -> registry index, for looking a display's host output up in `sizes`.
+     order: Vec<usize>,
+     sizes: Arc<Mutex<Vec<(i32, i32)>>>,
++    /// Rank -> the size of the last frame that output actually produced. The host's
++    /// wl_output mode can lag a reconfiguration (and briefly announce a headless
++    /// output's default while it is re-enabled); a frame is what the capture can
++    /// really take, so a size seen here decides before the announced mode does.
++    seen: Arc<Mutex<Vec<(i32, i32)>>>,
+     /// Each host output's layout position as the host last announced it, registry-indexed.
+     positions: Arc<Mutex<Vec<(i32, i32)>>>,
+     layouts: Arc<Mutex<LayoutLedger>>,
+@@ -1381,6 +1398,7 @@ impl HostSession {
+             println!("[HostCapture] one more display can grow on a portal virtual monitor.");
+         }
+         state.arrange_grown = grow;
++        let seen = Arc::new(Mutex::new(vec![(0, 0); names.len() + usize::from(grow)]));
+         let mut outputs = Vec::new();
+         let mut grown_ctl = None;
+         for i in 0..names.len() + usize::from(grow) {
+@@ -1418,6 +1436,7 @@ impl HostSession {
+                     geoms.clone()
+                 },
+             );
++            let seen_sizes = seen.clone();
+             std::thread::Builder::new()
+                 .name(format!("pf-host-cap{i}"))
+                 .spawn(move || {
+@@ -1432,9 +1451,16 @@ impl HostSession {
+                             dma_formats,
+                             geoms,
+                         ),
+-                        None => {
+-                            capture_loop(&display, i, expect, gbm_path, from_main, wake_rd, sink)
+-                        }
++                        None => capture_loop(
++                            &display,
++                            i,
++                            expect,
++                            gbm_path,
++                            from_main,
++                            wake_rd,
++                            sink,
++                            seen_sizes,
++                        ),
+                     };
+                     if let Err(e) = outcome {
+                         eprintln!("[HostCapture] output {i} capture ended: {e}");
+@@ -1508,6 +1534,7 @@ impl HostSession {
+             layout,
+             order: order_for_session,
+             sizes,
++            seen,
+             positions,
+             layouts,
+             alive,
+@@ -1588,6 +1615,12 @@ impl HostSession {
+     /// host keeps its own mode instead of taking the requested one.
+     pub fn current_output_size(&self, display_id: u32) -> Option<(i32, i32)> {
+         let rank = self.output_index_for(display_id)?;
++        if let Some(&seen) = self.seen.lock().unwrap().get(rank)
++            && seen.0 > 0
++            && seen.1 > 0
++        {
++            return Some(seen);
++        }
+         let registry_idx = *self.order.get(rank)?;
+         let size = *self.sizes.lock().unwrap().get(registry_idx)?;
+         (size.0 > 0 && size.1 > 0).then_some(size)
+@@ -1664,6 +1697,10 @@ impl HostSession {
+             if rank >= self.outputs.len() {
+                 break;
+             }
++            // A size the previous capture saw says nothing about the one this Start aims at.
++            if let Some(seen) = self.seen.lock().unwrap().get_mut(rank) {
++                *seen = (0, 0);
++            }
+             // Frames buffered at another size stay: the capture consumes only frames of its own
+             // size, and a host that keeps its own mode brings the capture back to theirs.
+             self.outputs[rank].send(slot.start());
+@@ -3164,6 +3201,11 @@ fn apply_layout(
+         state.cfg_canceled = false;
+         let cfg = mgr.create_configuration(serial, qh, ());
+         let mut any = false;
++        // A configuration may enable each head once: enabling the same head twice is a
++        // protocol error, and a protocol error on this control connection disconnects it
++        // (taking the virtual pointer and every later layout request with it). Names are
++        // the only safe match; a fallback by rank can pick the same head for two slots.
++        let mut configured: Vec<_> = Vec::new();
+         for (i, slot) in slots.iter().enumerate() {
+             if !slot.active {
+                 continue;
+@@ -3173,19 +3215,35 @@ fn apply_layout(
+                 .get(i)
+                 .and_then(|&oi| state.outputs.get(oi))
+                 .and_then(|(_, n)| n.clone());
+-            let head = match want_name
++            let matched = want_name
+                 .as_ref()
+-                .and_then(|n| state.heads.iter().find(|(_, hn)| hn.as_ref() == Some(n)))
+-                .or_else(|| state.heads.get(i))
+-            {
+-                Some((h, _)) => h.clone(),
+-                None => {
++                .and_then(|n| state.heads.iter().find(|(_, hn)| hn.as_ref() == Some(n)));
++            let head = match (want_name.as_ref(), matched) {
++                (Some(_), Some((h, _))) => h.clone(),
++                (None, _) => match state.heads.get(i) {
++                    Some((h, _)) => h.clone(),
++                    None => {
++                        eprintln!(
++                            "[HostCapture] no output-management head for output {i}; not resized."
++                        );
++                        continue;
++                    }
++                },
++                (Some(name), None) => {
+                     eprintln!(
+-                        "[HostCapture] no output-management head for output {i}; not resized."
++                        "[HostCapture] output {i} wants {name}, but no head carries that name; not resized."
+                     );
+                     continue;
+                 }
+             };
++            if configured.contains(&head.id()) {
++                eprintln!(
++                    "[HostCapture] output {i} maps to head {} already configured; skipped.",
++                    head.id()
++                );
++                continue;
++            }
++            configured.push(head.id());
+             let cfg_head = cfg.enable_head(&head, qh, ());
+             cfg_head.set_custom_mode(slot.want.0, slot.want.1, 0);
+             cfg_head.set_position(slot.pos.0, slot.pos.1);
+@@ -3506,6 +3564,7 @@ fn capture_loop(
+     from_main: Receiver<ToHost>,
+     wake_rd: OwnedFd,
+     frames: FrameSink,
++    seen: Arc<Mutex<Vec<(i32, i32)>>>,
+ ) -> Result<(), String> {
+     let path = socket_path(display).ok_or("XDG_RUNTIME_DIR is unset")?;
+     let stream = UnixStream::connect(&path).map_err(|e| format!("connect {path}: {e}"))?;
+@@ -3564,6 +3623,7 @@ fn capture_loop(
+             &from_main,
+             &frames,
+             &mut want,
++            &seen,
+         ) {
+             ExtOutcome::Finished => return Ok(()),
+             ExtOutcome::Unavailable(e) => {
+@@ -3688,6 +3748,7 @@ fn capture_loop(
+             .map(|(_, w, h)| (w, h))
+             .or(state.announce_shm.map(|(_, w, h, _)| (w, h)))
+             .ok_or("screencopy announced no buffer type")?;
++        note_seen_size(&seen, index, fw, fh);
+         let mut renegotiate = false;
+         if announced != Some((fw, fh)) {
+             announced = Some((fw, fh));
+@@ -3900,6 +3961,7 @@ fn capture_loop_ext(
+     from_main: &Receiver<ToHost>,
+     frames: &FrameSink,
+     want: &mut Option<Want>,
++    seen: &Mutex<Vec<(i32, i32)>>,
+ ) -> ExtOutcome {
+     let qh = queue.handle();
+     let mut slots: Vec<Option<SlotBuffer>> = (0..SLOTS).map(|_| None).collect();
+@@ -4029,6 +4091,7 @@ fn capture_loop_ext(
+             teardown(&session, &source);
+             return ExtOutcome::Unavailable("constraints carried no size".into());
+         };
++        note_seen_size(seen, index, cw, ch);
+         if (cw, ch) != (want_w, want_h) {
+             // The encoder is configured for (want_w, want_h): hold frames until the
+             // host applies the resize rather than capture mismatched buffers.
+diff --git a/crates/selkies-rtc/src/signaling/client.rs b/crates/selkies-rtc/src/signaling/client.rs
+index adb9d8b..a6f60d6 100644
+--- a/crates/selkies-rtc/src/signaling/client.rs
++++ b/crates/selkies-rtc/src/signaling/client.rs
+@@ -91,7 +91,7 @@ impl Connector for RegistryConnector {
+             let (incoming_tx, incoming) = mpsc::unbounded_channel::<String>();
+             tokio::spawn(async move {
+                 registry
+-                    .serve(peer_socket, inbound_rx, "in-process", None, None)
++                    .serve(peer_socket, inbound_rx, "in-process", None, None, false)
+                     .await;
+             });
+             tokio::spawn(async move {
+diff --git a/crates/selkies-rtc/src/signaling/registry.rs b/crates/selkies-rtc/src/signaling/registry.rs
+index 8c97fc1..3c7e01b 100644
+--- a/crates/selkies-rtc/src/signaling/registry.rs
++++ b/crates/selkies-rtc/src/signaling/registry.rs
+@@ -376,6 +376,7 @@ impl PeerRegistry {
+         raddr: &str,
+         host: Option<&str>,
+         ceiling: Option<ClientType>,
++        trusted: bool,
+     ) {
+         let text = loop {
+             match inbound.recv().await {
+@@ -393,7 +394,7 @@ impl PeerRegistry {
+                 }
+             }
+         };
+-        let peer_id = match self.hello_peer(&text, &socket, raddr, host, ceiling) {
++        let peer_id = match self.hello_peer(&text, &socket, raddr, host, ceiling, trusted) {
+             Ok(peer_id) => peer_id,
+             Err(refusal) => {
+                 error!(target: "signaling", "Error during handshake with peer {raddr}: {}", refusal.log);
+@@ -655,11 +656,15 @@ impl PeerRegistry {
+         raddr: &str,
+         host: Option<&str>,
+         ceiling: Option<ClientType>,
++        trusted: bool,
+     ) -> Result<String, Refusal> {
+         let hello = parse_hello(text)?;
+         let mut state = self.state();
+         let mut client_type = hello.client_type;
+-        if !hello.is_server && self.secure_token_rejected(hello.client_token.as_deref()) {
++        // A reverse proxy that authenticated the page and presented the session
++        // token vouches for this connection; the hello itself may carry no
++        // token because the proxy keeps the engine credential server-side.
++        if !hello.is_server && !trusted && self.secure_token_rejected(hello.client_token.as_deref()) {
+             return Err(Refusal {
+                 code: 4001,
+                 reason: "Invalid authentication token".to_owned(),
+@@ -674,8 +679,10 @@ impl PeerRegistry {
+             });
+         }
+         if !hello.is_server {
+-            client_type =
+-                self.secure_effective_client_type(client_type, hello.client_token.as_deref());
++            if !trusted {
++                client_type =
++                    self.secure_effective_client_type(client_type, hello.client_token.as_deref());
++            }
+             if ceiling == Some(ClientType::Viewer) && client_type == Some(ClientType::Controller) {
+                 client_type = Some(ClientType::Viewer);
+             }
+diff --git a/crates/selkies/src/display/mod.rs b/crates/selkies/src/display/mod.rs
+index eae1cc2..6b44639 100644
+--- a/crates/selkies/src/display/mod.rs
++++ b/crates/selkies/src/display/mod.rs
+@@ -94,7 +94,7 @@ pub use resize::{
+     grow_framebuffer, has_pluggable_outputs, read_realized_root, refresh_output_mode,
+     resize_display, retire_displays,
+ };
+-pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
++pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, display_number, wayland_output_id};
+ 
+ /// A display's rectangle, `(x, y, w, h)` in root coordinates.
+ pub type Rect = (i32, i32, i32, i32);
+diff --git a/crates/selkies/src/display/wayland.rs b/crates/selkies/src/display/wayland.rs
+index 54ee04b..f319196 100644
+--- a/crates/selkies/src/display/wayland.rs
++++ b/crates/selkies/src/display/wayland.rs
+@@ -45,14 +45,23 @@ pub fn wayland_output_id(display_id: Option<&str>) -> u32 {
+     let Some(name) = display_id.filter(|d| !d.is_empty() && *d != PRIMARY_DISPLAY) else {
+         return 1;
+     };
+-    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+-    let digits = &name[stem.len()..];
+-    let n = if (1..=9).contains(&digits.len()) {
+-        digits.parse::<u32>().unwrap_or(2)
+-    } else {
+-        2
+-    };
+-    n.max(2)
++    display_number(name).unwrap_or(2)
++}
++
++/// The `N` of a `displayN` name (`display2`, `display3`, ...), the displays that address an
++/// output of their own.
++///
++/// `None` for `primary` and for every other name: a name that does not fit the numbered form
++/// cannot be checked against the host compositor's output capacity.
++pub fn display_number(display_id: &str) -> Option<u32> {
++    if display_id == PRIMARY_DISPLAY {
++        return None;
++    }
++    let digits = display_id.strip_prefix("display")?;
++    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    digits.parse::<u32>().ok().filter(|n| *n >= 2)
+ }
+ 
+ /// The compositor's outputs by id.
+@@ -386,6 +395,20 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn display_numbers_name_their_own_output() {
++        assert_eq!(display_number("primary"), None);
++        assert_eq!(display_number("secondary"), None);
++        assert_eq!(display_number("display"), None);
++        assert_eq!(display_number("display0"), None);
++        assert_eq!(display_number("display1"), None);
++        assert_eq!(display_number("display01"), None);
++        assert_eq!(display_number("display2"), Some(2));
++        assert_eq!(display_number("display3"), Some(3));
++        assert_eq!(display_number("display12"), Some(12));
++        assert_eq!(display_number("display-2"), None);
++    }
++
+     #[test]
+     fn secondary_outputs_keep_shrink_or_recreate() {
+         let layout = super::super::Layout::new(1280, 0, 800, 600);
+diff --git a/crates/selkies/src/http/mod.rs b/crates/selkies/src/http/mod.rs
+index e6725ea..13c20cb 100644
+--- a/crates/selkies/src/http/mod.rs
++++ b/crates/selkies/src/http/mod.rs
+@@ -279,10 +279,24 @@ pub fn require_one_listen_setting(s: &Settings) -> Result<(), ConfigError> {
+ /// the pages connected to the active one.
+ #[async_trait]
+ pub trait Supervisor: Send + Sync {
+-    /// The active mode (`websockets`, `webrtc`), or none between services.
++    /// The active mode (`websockets`, `webrtc`), or none between services. With
++    /// concurrent transports this is the preferred mode the page starts on.
+     fn current_mode(&self) -> Option<String>;
+     /// Every registered mode, in registration order.
+     fn available_modes(&self) -> Vec<String>;
++    /// Whether a named transport is serving. The default matches the one active mode;
++    /// a supervisor that runs transports side by side answers each of them.
++    fn is_mode_active(&self, mode: &str) -> bool {
++        self.current_mode().as_deref() == Some(mode)
++    }
++    /// Whether a transport is serving and ready to accept a page.
++    fn transport_ready(&self, mode: &str) -> bool {
++        self.is_mode_active(mode)
++    }
++    /// Whether more than one transport is serving at the same time.
++    fn concurrent(&self) -> bool {
++        false
++    }
+     /// Stop the active service and start `mode`; the error text is what `/api/switch`
+     /// answers with (`Service <mode> not found` for an unknown one).
+     async fn switch_to_mode(&self, mode: &str) -> Result<(), String>;
+diff --git a/crates/selkies/src/http/route_tests.rs b/crates/selkies/src/http/route_tests.rs
+index e3a514c..b0a8d15 100644
+--- a/crates/selkies/src/http/route_tests.rs
++++ b/crates/selkies/src/http/route_tests.rs
+@@ -1594,7 +1594,8 @@ async fn operator_routes() {
+     let r = app.call("GET", "/api/status", &[]).await;
+     assert_eq!(
+         r.json(),
+-        json!({"current_mode": null, "available_modes": ["fake"], "enable_dual_mode": true,
++        json!({"current_mode": null, "available_modes": ["fake"], "transport_ready": {"fake": false},
++                                "concurrent": false, "enable_dual_mode": true,
+                                 "ui_layout": "default", "ui_layout_allowed": ["default"], "pelorus": false}),
+         "the status names the mode, the layouts, and whether Pelorus is served"
+     );
+diff --git a/crates/selkies/src/http/routes.rs b/crates/selkies/src/http/routes.rs
+index 727753e..01e540c 100644
+--- a/crates/selkies/src/http/routes.rs
++++ b/crates/selkies/src/http/routes.rs
+@@ -84,9 +84,16 @@ pub fn json_error(status: StatusCode, message: &str) -> Response {
+ /// before any stream connects (the dual-mode toggle, the layout and the layouts allowed, and
+ /// whether Pelorus is served, which decides whether its panel is offered).
+ async fn handle_status(State(state): State<AppState>) -> Response {
++    let modes = state.supervisor.available_modes();
++    let ready: serde_json::Map<String, serde_json::Value> = modes
++        .iter()
++        .map(|mode| (mode.clone(), json!(state.supervisor.transport_ready(mode))))
++        .collect();
+     let body = json!({
+         "current_mode": state.supervisor.current_mode(),
+-        "available_modes": state.supervisor.available_modes(),
++        "available_modes": modes,
++        "transport_ready": ready,
++        "concurrent": state.supervisor.concurrent(),
+         "enable_dual_mode": state.config.enable_dual_mode,
+         "ui_layout": state.config.ui_layout,
+         "ui_layout_allowed": state.config.ui_layout_allowed,
+diff --git a/crates/selkies/src/http/supervisor.rs b/crates/selkies/src/http/supervisor.rs
+index 051063e..f25c4a5 100644
+--- a/crates/selkies/src/http/supervisor.rs
++++ b/crates/selkies/src/http/supervisor.rs
+@@ -16,6 +16,7 @@
+ //! defaults, which depend on the resolved encoder. A service task that dies logs the error
+ //! and clears the active mode, so the status route tells the truth.
+ 
++use std::collections::HashSet;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -38,6 +39,12 @@ pub trait StreamingService: Send + Sync {
+     async fn start(&self) -> Result<(), String>;
+     /// Ask the running service to end; `start` returns once it has.
+     async fn stop(&self);
++    /// Whether the transport can serve a page now: its listener or ICE muxes
++    /// are up and its registry answers. A service that failed to start removes
++    /// itself from the supervisor, so this also covers a dying transport.
++    fn ready(&self) -> bool {
++        true
++    }
+     /// The connected pages (see [`Supervisor::sessions`]).
+     async fn sessions(&self) -> Vec<Json>;
+     /// Close one page's connection; false for an unknown id.
+@@ -46,8 +53,12 @@ pub trait StreamingService: Send + Sync {
+ 
+ struct Active {
+     mode: Option<String>,
+-    task: Option<JoinHandle<Result<(), String>>>,
+-    /// Bumped per start, so a dying task clears only the mode it was started for.
++    tasks: Vec<(String, JoinHandle<Result<(), String>>)>,
++    /// The transports whose `start` future is still running.
++    started: HashSet<String>,
++    /// Whether the current run serves more than one transport at a time.
++    concurrent: bool,
++    /// Bumped per start, so a dying task clears only the run it was started for.
+     generation: u64,
+ }
+ 
+@@ -66,7 +77,9 @@ impl ModeSupervisor {
+             lock: tokio::sync::Mutex::new(()),
+             active: Arc::new(Mutex::new(Active {
+                 mode: None,
+-                task: None,
++                tasks: Vec::new(),
++                started: HashSet::new(),
++                concurrent: false,
+                 generation: 0,
+             })),
+         }
+@@ -84,33 +97,89 @@ impl ModeSupervisor {
+         self.service(&mode)
+     }
+ 
+-    /// Stop the active service, escalating to a cancel after [`STOP_GRACE`].
++    /// Stop every service of the current run, escalating to a cancel after [`STOP_GRACE`].
+     async fn stop_service(&self) {
+-        let (mode, task) = {
++        let tasks = {
+             let mut active = self.active.lock();
+-            let Some(mode) = active.mode.clone() else {
+-                return;
+-            };
+-            (mode, active.task.take())
++            let tasks = std::mem::take(&mut active.tasks);
++            active.started.clear();
++            active.concurrent = false;
++            tasks
+         };
+-        log::info!(target: "server", "Stopping service: {mode}");
+-        if let Some(service) = self.service(&mode) {
+-            service.stop().await;
++        for (name, _) in &tasks {
++            log::info!(target: "server", "Stopping service: {name}");
++            if let Some(service) = self.service(name) {
++                service.stop().await;
++            }
+         }
+-        if let Some(task) = task {
++        for (name, task) in tasks {
+             let abort = task.abort_handle();
+             match tokio::time::timeout(STOP_GRACE, task).await {
+                 Ok(_) => {}
+                 Err(_) => {
+-                    log::warn!(target: "server", "Timeout while stopping '{mode}'. Canceling task.");
++                    log::warn!(target: "server", "Timeout while stopping '{name}'. Canceling task.");
+                     abort.abort();
+-                    log::info!(target: "server", "Task canceled after timeout for '{mode}'.");
++                    log::info!(target: "server", "Task canceled after timeout for '{name}'.");
++                }
++            }
++        }
++        self.active.lock().mode = None;
++    }
++
++    /// Start one service and publish it for the routes.
++    fn spawn_service(&self, mode: &str, service: Arc<dyn StreamingService>, generation: u64) {
++        // Publish the name before the future can run: a service that dies at once
++        // must remove an entry that is already there.
++        self.active.lock().started.insert(mode.to_string());
++        let shared = self.active.clone();
++        let name = mode.to_string();
++        let task_name = name.clone();
++        let task = tokio::spawn(async move {
++            let outcome = service.start().await;
++            {
++                let mut active = shared.lock();
++                if active.generation == generation {
++                    active.started.remove(&task_name);
++                    if active.started.is_empty() {
++                        active.mode = None;
++                        active.concurrent = false;
++                    }
+                 }
+             }
++            match &outcome {
++                Ok(()) => log::info!(target: "server", "Service '{name}' ended"),
++                Err(exc) => {
++                    log::error!(target: "server", "Service '{name}' terminated unexpectedly: {exc:?}")
++                }
++            }
++            outcome
++        });
++        self.active
++            .lock()
++            .tasks
++            .push((mode.to_string(), task));
++    }
++
++    /// Start every registered transport at once. Each page then chooses the one that
++    /// fits its network; a dying transport leaves the others serving.
++    pub async fn start_concurrent(&self, preferred: &str) -> Result<(), String> {
++        let _guard = self.lock.lock().await;
++        self.stop_service().await;
++        // WebRTC cannot ride a WebSockets-only encoder, and both planes share the
++        // encoder setting; the RTC filter is the intersection of the two.
++        apply_mode_to_settings("webrtc");
++        let generation = {
++            let mut active = self.active.lock();
++            active.generation += 1;
++            active.mode = Some(preferred.to_string());
++            active.concurrent = true;
++            active.generation
++        };
++        for (name, service) in &self.services {
++            log::info!(target: "server", "Starting service alongside the others: {name}");
++            self.spawn_service(name, service.clone(), generation);
+         }
+-        let mut active = self.active.lock();
+-        active.mode = None;
+-        active.task = None;
++        Ok(())
+     }
+ 
+     /// Stop whatever runs, for shutdown.
+@@ -139,52 +208,87 @@ impl Supervisor for ModeSupervisor {
+         self.services.iter().map(|(name, _)| name.clone()).collect()
+     }
+ 
++    fn is_mode_active(&self, mode: &str) -> bool {
++        self.active.lock().started.contains(mode)
++    }
++
++    fn transport_ready(&self, mode: &str) -> bool {
++        if !self.is_mode_active(mode) {
++            return false;
++        }
++        self.service(mode).is_some_and(|service| service.ready())
++    }
++
++    fn concurrent(&self) -> bool {
++        self.active.lock().concurrent
++    }
++
+     async fn switch_to_mode(&self, mode: &str) -> Result<(), String> {
+         let Some(service) = self.service(mode) else {
+             return Err(format!("Service {mode} not found"));
+         };
+         let _guard = self.lock.lock().await;
+-        if self.active.lock().mode.as_deref() == Some(mode) {
+-            log::info!(target: "server", "Mode {mode} is already active.");
+-            return Ok(());
++        {
++            let active = self.active.lock();
++            if !active.concurrent && active.mode.as_deref() == Some(mode) && !active.tasks.is_empty() {
++                log::info!(target: "server", "Mode {mode} is already active.");
++                return Ok(());
++            }
+         }
+         self.stop_service().await;
+         log::info!(target: "server", "Starting service: {mode}");
+         apply_mode_to_settings(mode);
+-        let shared = self.active.clone();
+-        let name = mode.to_string();
+         // The mode is published before the task can run, so one that dies at once clears it.
+-        let mut active = self.active.lock();
+-        active.generation += 1;
+-        let generation = active.generation;
+-        active.mode = Some(mode.to_string());
+-        active.task = Some(tokio::spawn(async move {
+-            let outcome = service.start().await;
+-            if let Err(exc) = &outcome {
+-                log::error!(target: "server", "Service '{name}' terminated unexpectedly: {exc:?}");
+-                let mut active = shared.lock();
+-                if active.generation == generation {
+-                    active.mode = None;
+-                    active.task = None;
+-                }
+-            }
+-            outcome
+-        }));
++        let generation = {
++            let mut active = self.active.lock();
++            active.generation += 1;
++            active.mode = Some(mode.to_string());
++            active.concurrent = false;
++            active.generation
++        };
++        self.spawn_service(mode, service, generation);
+         Ok(())
+     }
+ 
+     async fn sessions(&self) -> Vec<Json> {
+-        match self.active_service() {
+-            Some(service) => service.sessions().await,
+-            None => Vec::new(),
++        let (concurrent, active): (bool, Vec<String>) = {
++            let active = self.active.lock();
++            (active.concurrent, active.started.iter().cloned().collect())
++        };
++        if !concurrent {
++            return match self.active_service() {
++                Some(service) => service.sessions().await,
++                None => Vec::new(),
++            };
++        }
++        let mut sessions = Vec::new();
++        for name in active {
++            if let Some(service) = self.service(&name) {
++                sessions.extend(service.sessions().await);
++            }
+         }
++        sessions
+     }
+ 
+     async fn disconnect_session(&self, id: &str) -> bool {
+-        match self.active_service() {
+-            Some(service) => service.disconnect_session(id).await,
+-            None => false,
++        let (concurrent, active): (bool, Vec<String>) = {
++            let active = self.active.lock();
++            (active.concurrent, active.started.iter().cloned().collect())
++        };
++        if !concurrent {
++            return match self.active_service() {
++                Some(service) => service.disconnect_session(id).await,
++                None => false,
++            };
++        }
++        for name in active {
++            if let Some(service) = self.service(&name) {
++                if service.disconnect_session(id).await {
++                    return true;
++                }
++            }
+         }
++        false
+     }
+ }
+ 
+diff --git a/crates/selkies/src/server/mod.rs b/crates/selkies/src/server/mod.rs
+index 0c38d2a..f6c045b 100644
+--- a/crates/selkies/src/server/mod.rs
++++ b/crates/selkies/src/server/mod.rs
+@@ -450,7 +450,11 @@ pub async fn run() -> Result<(), String> {
+     // finds its transport in force and has its first SETTINGS read.
+     info!(target: "main", "{}", startup_summary());
+     let mode = settings().mode().to_string();
+-    crate::http::Supervisor::switch_to_mode(&*modes, &mode).await?;
++    if settings().concurrent_transports().on {
++        modes.start_concurrent(&mode).await?;
++    } else {
++        crate::http::Supervisor::switch_to_mode(&*modes, &mode).await?;
++    }
+     let server = Server::start(&state, router)
+         .await
+         .map_err(|e| e.to_string())?;
+diff --git a/crates/selkies/src/server/stack.rs b/crates/selkies/src/server/stack.rs
+index 5c3cfe7..69816d2 100644
+--- a/crates/selkies/src/server/stack.rs
++++ b/crates/selkies/src/server/stack.rs
+@@ -248,6 +248,10 @@ impl host::Supervisor for TransportSupervisor {
+         crate::http::Supervisor::current_mode(&*self.modes)
+     }
+ 
++    fn is_mode_active(&self, mode: &str) -> bool {
++        crate::http::Supervisor::is_mode_active(&*self.modes, mode)
++    }
++
+     /// Fires `run_after_connect` when the first client arrives and `run_after_disconnect` when
+     /// the last leaves, killing a hook that wedges past five minutes.
+     fn set_clients_present(&self, present: bool) {
+diff --git a/crates/selkies/src/settings/table.rs b/crates/selkies/src/settings/table.rs
+index a457d89..5f654e1 100644
+--- a/crates/selkies/src/settings/table.rs
++++ b/crates/selkies/src/settings/table.rs
+@@ -1209,6 +1209,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
+         sensitive: false,
+         client_excluded: false,
+     },
++    SettingDef {
++        name: "concurrent_transports",
++        kind: Kind::Bool,
++        default: "False",
++        help: "Serve WebSockets and WebRTC at the same time, so each page picks the transport that fits its network and falls back without interrupting the others",
++        env_vars: &[],
++        allowed: &[],
++        value_range: None,
++        min: None,
++        max: None,
++        default_value: None,
++        sensitive: false,
++        client_excluded: true,
++    },
+     SettingDef {
+         name: "audio_device_name",
+         kind: Kind::Str,
+@@ -3119,6 +3133,10 @@ impl Settings {
+         self.bool_setting("enable_dual_mode")
+     }
+ 
++    pub fn concurrent_transports(&self) -> BoolSetting {
++        self.bool_setting("concurrent_transports")
++    }
++
+     pub fn audio_device_name(&self) -> &str {
+         self.str_value("audio_device_name")
+     }
+diff --git a/crates/selkies/src/webrtc/routes.rs b/crates/selkies/src/webrtc/routes.rs
+index 22fcbab..96c8041 100644
+--- a/crates/selkies/src/webrtc/routes.rs
++++ b/crates/selkies/src/webrtc/routes.rs
+@@ -45,7 +45,7 @@ pub async fn signaling_handler(
+     parts: Parts,
+     upgrade: Result<WebSocketUpgrade, UpgradeRejection>,
+ ) -> Response {
+-    if service.current_mode().as_deref() != Some("webrtc") {
++    if !service.deps.supervisor.is_mode_active("webrtc") {
+         return (StatusCode::CONFLICT, "WebRTC mode is inactive").into_response();
+     }
+     let Some(registry) = service.peer_registry() else {
+@@ -69,7 +69,11 @@ pub async fn signaling_handler(
+         Err(rejection) => return rejection.into_response(),
+     };
+     // Secure mode's HELLO token governs; elsewhere only a controller's credential is one.
+-    let ceiling = match Principal::of(&parts.extensions) {
++    // A trusted reverse proxy has already checked the page and presented the session
++    // token on this socket, so its hello needs no second copy of the credential.
++    let principal = Principal::of(&parts.extensions);
++    let trusted = !matches!(principal, Principal::Anonymous);
++    let ceiling = match principal {
+         Principal::Controller(_) => Some(ClientType::Controller),
+         Principal::Anonymous if service.deps.tokens.is_secure() => None,
+         _ => Some(ClientType::Viewer),
+@@ -91,7 +95,7 @@ pub async fn signaling_handler(
+         .get(header::HOST)
+         .and_then(|v| v.to_str().ok())
+         .map(str::to_owned);
+-    upgrade.on_upgrade(move |ws| serve_signaling(registry, ws, raddr, host, ceiling))
++    upgrade.on_upgrade(move |ws| serve_signaling(registry, ws, raddr, host, ceiling, trusted))
+ }
+ 
+ /// The IP address a request's `Host` header names, with or without its port (`203.0.113.7:8080`,
+@@ -112,6 +116,7 @@ pub async fn serve_signaling(
+     raddr: String,
+     host: Option<String>,
+     ceiling: Option<ClientType>,
++    trusted: bool,
+ ) {
+     let (peer_socket, mut outbox) = socket();
+     let (inbound_tx, inbound_rx) = mpsc::channel(1024);
+@@ -157,7 +162,7 @@ pub async fn serve_signaling(
+         }
+     });
+     registry
+-        .serve(peer_socket, inbound_rx, &raddr, host.as_deref(), ceiling)
++        .serve(peer_socket, inbound_rx, &raddr, host.as_deref(), ceiling, trusted)
+         .await;
+     reader.abort();
+     let _ = writer.await;
+diff --git a/crates/selkies/src/webrtc/service.rs b/crates/selkies/src/webrtc/service.rs
+index c3bc42d..e793112 100644
+--- a/crates/selkies/src/webrtc/service.rs
++++ b/crates/selkies/src/webrtc/service.rs
+@@ -666,7 +666,7 @@ impl WebRtcService {
+         }
+         if display_id != "primary" && client_type == ClientType::Controller {
+             self.refresh_second_screen_capacity().await;
+-            let (available, reason) = self.second_screen_availability();
++            let (available, reason) = self.display_availability(display_id);
+             if !available {
+                 warn!(target: "webrtc", "Secondary display '{display_id}' refused: {reason}");
+                 self.close_peer_signaling(peer_id, 4000, &reason);
+@@ -775,21 +775,9 @@ impl WebRtcService {
+             return (true, String::new());
+         }
+         if !host_display.is_empty() {
+-            return match self.st.lock().host_output_capacity {
+-                None => (
+-                    false,
+-                    "The host compositor's outputs are not known yet.".into(),
+-                ),
+-                Some(c) if c < 0 => (
+-                    false,
+-                    "The host compositor's outputs are not known yet.".into(),
+-                ),
+-                Some(c) if c < 2 => (
+-                    false,
+-                    "The host compositor has a single output, so a second display has nothing to capture.".into(),
+-                ),
+-                Some(_) => (true, String::new()),
+-            };
++            // The guest compositor creates and sizes an output for a window before the
++            // page asks for it; the host output count is a stale snapshot, not a limit.
++            return (true, String::new());
+         }
+         if self.input().is_none() {
+             return (false, "The input system is not up yet.".into());
+@@ -797,6 +785,32 @@ impl WebRtcService {
+         self.deps.display.session_screen_capability()
+     }
+ 
++    /// Whether this session can attach `display_id`: the global second-screen answer, then,
++    /// under a host compositor, that a numbered display fits the host's output capacity
++    /// (`display2` needs 2 outputs, `display3` 3, and so on).
++    pub fn display_availability(&self, display_id: &str) -> (bool, String) {
++        let (available, reason) = self.second_screen_availability();
++        if !available {
++            return (false, reason);
++        }
++        if display_id == "primary" {
++            return (true, String::new());
++        }
++        if !self.wayland() || settings().wayland_host_display().trim().is_empty() {
++            return (true, String::new());
++        }
++        let Some(n) = crate::display::display_number(display_id) else {
++            return (
++                false,
++                format!(
++                    "'{display_id}' is not a numbered display; use primary or displayN (N >= 2)."
++                ),
++            );
++        };
++        let _ = n;
++        (true, String::new())
++    }
++
+     /// Re-read what bounds a second display on this backend; true when the answer changed.
+     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
+         if !self.wayland() {
+@@ -2055,7 +2069,7 @@ impl crate::http::tokens::ReconcileHook for WebRtcService {
+ 
+ impl crate::http::TurnSource for WebRtcService {
+     fn rtc_config(&self) -> crate::http::TurnVerdict {
+-        if self.deps.supervisor.current_mode().as_deref() != Some("webrtc") {
++        if !self.deps.supervisor.is_mode_active("webrtc") {
+             return crate::http::TurnVerdict::Inactive;
+         }
+         let registry = self.registry.read().clone();
+diff --git a/crates/selkies/src/webrtc/tests.rs b/crates/selkies/src/webrtc/tests.rs
+index 88f9175..d67471a 100644
+--- a/crates/selkies/src/webrtc/tests.rs
++++ b/crates/selkies/src/webrtc/tests.rs
+@@ -909,7 +909,7 @@ async fn signaling_client(
+     let (peer_socket, outbox) = socket();
+     let (tx, rx) = tokio::sync::mpsc::channel(16);
+     let registry = registry.clone();
+-    tokio::spawn(async move { registry.serve(peer_socket, rx, "test", None, None).await });
++    tokio::spawn(async move { registry.serve(peer_socket, rx, "test", None, None, false).await });
+     let hello = json!({"client_type": "controller", "client_slot": 1, "display_id": display});
+     tx.send(Inbound::Text(format!("HELLO client {hello}")))
+         .await
+@@ -2726,7 +2726,7 @@ async fn owner_a_reload_still_gathering_keeps_the_display() {
+     let registry = rig.service.peer_registry().expect("running");
+     let (peer_socket, _outbox) = socket();
+     let (tx, rx) = tokio::sync::mpsc::channel(16);
+-    tokio::spawn(async move { registry.serve(peer_socket, rx, "test", None, None).await });
++    tokio::spawn(async move { registry.serve(peer_socket, rx, "test", None, None, false).await });
+     let hello = json!({"client_type": "controller", "client_slot": 1, "display_id": "primary",
+                        "client_tab_id": "tab-a"});
+     tx.send(Inbound::Text(format!("HELLO client {hello}")))
+diff --git a/crates/selkies/src/webrtc/wiring.rs b/crates/selkies/src/webrtc/wiring.rs
+index 93d91de..e9fd594 100644
+--- a/crates/selkies/src/webrtc/wiring.rs
++++ b/crates/selkies/src/webrtc/wiring.rs
+@@ -607,6 +607,12 @@ impl crate::http::supervisor::StreamingService for RtcStreaming {
+         Ok(())
+     }
+ 
++    fn ready(&self) -> bool {
++        // The signaling route answers only once the registry exists; before
++        // that the ICE muxes or the service setup are still coming up.
++        self.service.peer_registry().is_some()
++    }
++
+     async fn stop(&self) {
+         self.stop.notify_one();
+     }
+diff --git a/crates/selkies/src/ws/handler.rs b/crates/selkies/src/ws/handler.rs
+index 24d289d..99fa806 100644
+--- a/crates/selkies/src/ws/handler.rs
++++ b/crates/selkies/src/ws/handler.rs
+@@ -138,7 +138,7 @@ pub async fn websocket_handler(
+     parts: Parts,
+     upgrade: Result<WebSocketUpgrade, UpgradeRejection>,
+ ) -> Response {
+-    if service.deps.supervisor.current_mode().as_deref() != Some("websockets") {
++    if !service.deps.supervisor.is_mode_active("websockets") {
+         return (StatusCode::CONFLICT, "WebSocket mode is inactive").into_response();
+     }
+     let wants_upgrade = parts
+@@ -807,7 +807,7 @@ impl Connection {
+         if display_id != PRIMARY_DISPLAY {
+             // The published setting can lag a host-side change; re-read first.
+             service.refresh_second_screen_capacity().await;
+-            let (available, reason) = service.second_screen_availability();
++            let (available, reason) = service.display_availability(&display_id);
+             if !available {
+                 warn!(target: "ws", "Client from {} attempted to connect as secondary display ('{display_id}'), but it is unavailable: {reason} Rejecting connection.", self.client.remote);
+                 if say(&self.client, format!("KILL {reason}")).await {
+@@ -829,6 +829,12 @@ impl Connection {
+             self.join_beside_owner(&parsed).await;
+             return Flow::Continue(());
+         }
++        if display_id != PRIMARY_DISPLAY
++            && service.joins_beside_display(&display_id, id, self.tab_id.as_deref())
++        {
++            self.join_page(&display_id).await;
++            return Flow::Continue(());
++        }
+         if display_id == PRIMARY_DISPLAY
+             && let Some(tab) = &self.tab_id
+             && !service.reg.lock().owns(id, PRIMARY_DISPLAY)
+@@ -837,9 +843,6 @@ impl Connection {
+             service.st.lock().tab_used_at.insert(tab.clone(), now());
+         }
+         self.kill_superseded(&display_id).await;
+-        if display_id != PRIMARY_DISPLAY {
+-            self.deactivate_other_secondary(&display_id).await;
+-        }
+         self.seat(&display_id, &parsed).await;
+         if display_id == PRIMARY_DISPLAY {
+             let mut reg = service.reg.lock();
+@@ -921,12 +924,45 @@ impl Connection {
+         service.tell_display_settings(PRIMARY_DISPLAY, &[id]).await;
+     }
+ 
++    /// A controller sharing a secondary display is streamed with the owner, sizes nothing,
++    /// and keeps its own audio and video pause state. The display's capture stays the owner's.
++    async fn join_page(&mut self, display_id: &str) {
++        let service = self.service.clone();
++        let id = self.client.id;
++        let tab = self.tab_id.clone();
++        let fresh = {
++            let mut reg = service.reg.lock();
++            let pages = reg.pages.entry(display_id.to_string()).or_default();
++            if pages.iter().any(|(c, _)| *c == id) {
++                false
++            } else {
++                pages.push((id, tab));
++                true
++            }
++        };
++        if !fresh {
++            return;
++        }
++        let running = service.reg.lock().running.contains(display_id);
++        if !running {
++            let layout = service.st.lock().layouts.get(display_id).copied();
++            if let Some(layout) = layout {
++                service.start_capture_for_display(display_id, layout).await;
++            }
++        }
++        info!(target: "ws", "Controller {} joins '{display_id}' beside its owner.", self.client.remote);
++        say(&self.client, format!("PIPELINE_RESETTING {display_id}")).await;
++        service.schedule_idr_for_page(id, display_id);
++        service.tell_display_settings(display_id, &[id]).await;
++        service.send_current_cursor(&self.client).await;
++    }
++
+     /// A second controller of the same tab, or of none, takes an owned display over: the old
+     /// socket is killed, each step bounded since it is the one most likely frozen. The entry is
+     /// repointed before the close yields, so the superseded handler's teardown finds nothing it
+     /// owns and does not stop the capture being taken over.
+     async fn kill_superseded(&mut self, display_id: &str) {
+-        if display_id != PRIMARY_DISPLAY && display_id != "display2" {
++        if display_id != PRIMARY_DISPLAY && crate::display::display_number(display_id).is_none() {
+             return;
+         }
+         let service = self.service.clone();
+@@ -974,34 +1010,6 @@ impl Connection {
+         }
+     }
+ 
+-    /// A new secondary deactivates an existing different one: exactly one secondary at a time.
+-    async fn deactivate_other_secondary(&mut self, display_id: &str) {
+-        let service = self.service.clone();
+-        let id = self.client.id;
+-        let other = {
+-            let reg = service.reg.lock();
+-            reg.owners
+-                .iter()
+-                .find(|(d, owner)| {
+-                    d.as_str() != PRIMARY_DISPLAY && d.as_str() != display_id && **owner != id
+-                })
+-                .map(|(d, owner)| (d.clone(), reg.clients.get(owner).cloned()))
+-        };
+-        let Some((other_id, owner)) = other else {
+-            return;
+-        };
+-        warn!(target: "ws", "New secondary display '{display_id}' connected. Deactivating old secondary '{other_id}'.");
+-        service.stop_capture_for_display(&other_id).await;
+-        if let Some(d) = service.st.lock().displays.get_mut(&other_id) {
+-            d.video_active = false;
+-        }
+-        if let Some(owner) = owner {
+-            let _ = owner
+-                .send_bounded(Frame::text("VIDEO_STOPPED"), BOUNDED_SEND_SECONDS)
+-                .await;
+-        }
+-    }
+-
+     /// Register a new display entry, or take over an existing one: a warm takeover keeps the
+     /// capture, so its reset and IDR go here, where no reconfigure may run.
+     async fn seat(&mut self, display_id: &str, parsed: &ClientSettings) {
+@@ -1127,11 +1135,17 @@ impl Connection {
+     async fn handle_start_video(&mut self) {
+         let service = self.service.clone();
+         let id = self.client.id;
+-        let (was_paused, beside) = {
++        let (was_paused, beside, page) = {
+             let reg = service.reg.lock();
+-            (reg.video_paused.contains(&id), reg.is_beside(id))
++            (
++                reg.video_paused.contains(&id),
++                reg.is_beside(id),
++                self.display_id
++                    .as_deref()
++                    .is_some_and(|display| reg.is_page(display, id)),
++            )
+         };
+-        if beside || self.client.is_viewer() {
++        if beside || page || self.client.is_viewer() {
+             let at = now();
+             let last = service
+                 .st
+@@ -1159,6 +1173,14 @@ impl Connection {
+             service.reg.lock().video_paused.remove(&id);
+             info!(target: "ws", "START_VIDEO from resuming client ({}): rejoining its video feed.", self.client.remote);
+         }
++        if page {
++            let display_id = self.display_id.clone().unwrap_or_default();
++            say(&self.client, format!("PIPELINE_RESETTING {display_id}")).await;
++            service.schedule_idr_for_page(id, &display_id);
++            say(&self.client, "VIDEO_STARTED").await;
++            service.send_current_cursor(&self.client).await;
++            return;
++        }
+         let entry = self
+             .display_id
+             .clone()
+@@ -1233,6 +1255,16 @@ impl Connection {
+     async fn handle_stop_video(&mut self) {
+         let service = self.service.clone();
+         let id = self.client.id;
++        if self
++            .display_id
++            .as_deref()
++            .is_some_and(|display| service.reg.lock().is_page(display, id))
++        {
++            service.reg.lock().video_paused.insert(id);
++            info!(target: "ws", "STOP_VIDEO from shared page ({}): pausing its own video feed.", self.client.remote);
++            say(&self.client, "VIDEO_STOPPED").await;
++            return;
++        }
+         let beside = service.reg.lock().is_beside(id);
+         let entry = self
+             .display_id
+@@ -1245,13 +1277,23 @@ impl Connection {
+             }
+             Some(display_id) => {
+                 service.cancel_deferred_rejoin(id);
+-                let remaining = if display_id == PRIMARY_DISPLAY {
+-                    service.reg.lock().active_primary_consumers(Some(id)).len()
+-                } else {
+-                    0
++                let remaining = {
++                    let reg = service.reg.lock();
++                    if display_id == PRIMARY_DISPLAY {
++                        reg.active_primary_consumers(Some(id)).len()
++                    } else {
++                        reg.pages.get(&display_id).map_or(0, |pages| {
++                            pages
++                                .iter()
++                                .filter(|(c, _)| {
++                                    reg.clients.contains_key(c) && !reg.video_paused.contains(c)
++                                })
++                                .count()
++                        })
++                    }
+                 };
+                 if remaining > 0 {
+-                    info!(target: "ws", "STOP_VIDEO for 'primary' with {remaining} shared viewer(s) attached: pausing the controller, keeping the capture.");
++                    info!(target: "ws", "STOP_VIDEO for '{display_id}' with {remaining} shared page(s) attached: pausing the controller, keeping the capture.");
+                     service.reg.lock().video_paused.insert(id);
+                 } else {
+                     info!(target: "ws", "Received STOP_VIDEO for '{display_id}'. Stopping stream.");
+@@ -1379,6 +1421,10 @@ impl Connection {
+             reg.stats_subscribers.remove(&id);
+             reg.bulk.remove(&id);
+             reg.co_controllers.retain(|(c, _)| *c != id);
++            for pages in reg.pages.values_mut() {
++                pages.retain(|(c, _)| *c != id);
++            }
++            reg.pages.retain(|_, pages| !pages.is_empty());
+             let relays: Vec<_> = reg
+                 .relays
+                 .values_mut()
+diff --git a/crates/selkies/src/ws/host.rs b/crates/selkies/src/ws/host.rs
+index 4eeb099..9e5e2bc 100644
+--- a/crates/selkies/src/ws/host.rs
++++ b/crates/selkies/src/ws/host.rs
+@@ -349,8 +349,14 @@ pub trait Stats: Send + Sync {
+ /// The process supervisor the transport reports to ([`crate::server::stack::TransportSupervisor`]).
+ pub trait Supervisor: Send + Sync {
+     /// The transport in force, `websockets` or `webrtc`; `None` between services.
++    /// With concurrent transports this is the preferred mode a page starts on.
+     fn current_mode(&self) -> Option<String>;
+ 
++    /// Whether a named transport is serving; concurrent transports answer for both.
++    fn is_mode_active(&self, mode: &str) -> bool {
++        self.current_mode().as_deref() == Some(mode)
++    }
++
+     /// Whether any client is connected, for the idle shutdown gate.
+     fn set_clients_present(&self, present: bool);
+ 
+diff --git a/crates/selkies/src/ws/server.rs b/crates/selkies/src/ws/server.rs
+index 14afc18..d29b6b8 100644
+--- a/crates/selkies/src/ws/server.rs
++++ b/crates/selkies/src/ws/server.rs
+@@ -302,7 +302,10 @@ impl WsService {
+                 .is_some_and(|mk| perms.token.as_deref() == Some(mk.as_str())),
+             input_authorized: self.holds_input_authority(&perms.role, perms.token.as_deref()),
+             slot: Some(slot).filter(|s| !s.is_null()),
+-            co_controller: self.reg.lock().is_beside(client.id),
++            co_controller: {
++                let reg = self.reg.lock();
++                reg.is_beside(client.id) || reg.is_page_anywhere(client.id)
++            },
+         }
+     }
+ 
+@@ -404,7 +407,12 @@ impl WsService {
+         let live = |c: &ClientId| reg.clients.contains_key(c) && !reg.video_paused.contains(c);
+         let owner = usize::from(reg.owners.get(display_id).is_some_and(live));
+         if display_id != PRIMARY_DISPLAY {
+-            return owner;
++            let pages = reg
++                .pages
++                .get(display_id)
++                .map(|pages| pages.iter().filter(|(c, _)| live(c)).count())
++                .unwrap_or(0);
++            return owner + pages;
+         }
+         let beside = reg.co_controllers.iter().filter(|(c, _)| live(c)).count();
+         let viewers = reg
+@@ -770,12 +778,58 @@ impl WsService {
+         }
+     }
+ 
++    /// Whether a controller's `SETTINGS` for `display_id` makes it a page beside that
++    /// display's owner: with sharing on, a page of another tab than the live owner's. The
++    /// primary has its own beside list; every secondary keeps one here.
++    pub(crate) fn joins_beside_display(
++        &self,
++        display_id: &str,
++        client: ClientId,
++        tab_id: Option<&str>,
++    ) -> bool {
++        if display_id == PRIMARY_DISPLAY {
++            return self.joins_beside_owner(client, tab_id);
++        }
++        let (page, owner) = {
++            let reg = self.reg.lock();
++            let owner = reg
++                .owners
++                .get(display_id)
++                .and_then(|o| reg.clients.get(o).cloned());
++            (reg.is_page(display_id, client), owner)
++        };
++        if page {
++            return true;
++        }
++        if !settings().enable_sharing().on {
++            return false;
++        }
++        let Some(owner) = owner else {
++            return false;
++        };
++        if owner.id == client || owner.closed() {
++            return false;
++        }
++        let owner_tab = self
++            .st
++            .lock()
++            .displays
++            .get(display_id)
++            .and_then(|d| d.tab_id.clone());
++        match (tab_id, owner_tab) {
++            (Some(tab), Some(owner_tab)) => {
++                !tab.is_empty() && !owner_tab.is_empty() && tab != owner_tab
++            }
++            _ => false,
++        }
++    }
++
+     /// Hand a display whose owner is gone for good to the oldest controller beside it that
+     /// holds full permissions, else to the oldest: told `DISPLAY_OWNER`, the page sends its
+     /// settings again, and that `SETTINGS` takes the entry over. False when none is left.
+     pub(crate) async fn promote_co_controller(&self, display_id: &str) -> bool {
+         if display_id != PRIMARY_DISPLAY {
+-            return false;
++            return self.promote_page(display_id).await;
+         }
+         loop {
+             let (joiners, oldest) = {
+@@ -813,6 +867,44 @@ impl WsService {
+         }
+     }
+ 
++    /// Hand a secondary display whose owner is gone to the oldest page sharing it. That page
++    /// is told `DISPLAY_OWNER`, sends its settings again and takes the entry over.
++    pub(crate) async fn promote_page(&self, display_id: &str) -> bool {
++        loop {
++            let (_candidate, client) = {
++                let mut reg = self.reg.lock();
++                let Some(pages) = reg.pages.get(display_id) else {
++                    return false;
++                };
++                let Some(candidate) = pages
++                    .iter()
++                    .map(|(c, _)| *c)
++                    .find(|c| reg.clients.get(c).is_some_and(|client| !client.closed()))
++                else {
++                    return false;
++                };
++                if let Some(pages) = reg.pages.get_mut(display_id) {
++                    pages.retain(|(c, _)| *c != candidate);
++                }
++                (candidate, reg.clients.get(&candidate).cloned())
++            };
++            let Some(client) = client else {
++                continue;
++            };
++            let sent = client
++                .send_bounded(
++                    Frame::text(format!("DISPLAY_OWNER {display_id}")),
++                    BOUNDED_SEND_SECONDS,
++                )
++                .await;
++            if sent.is_err() {
++                continue;
++            }
++            info!(target: "ws", "The controller sharing '{display_id}' owns it now.");
++            return true;
++        }
++    }
++
+     /// Point a display's entry at the page that owns it now: its decode pace, frame
+     /// acknowledgements and round trips start over, and its stream waits for a key frame.
+     pub(crate) fn seat_display_page(
+@@ -1874,19 +1966,23 @@ impl WsService {
+         let message_for = |did: &str, d: &DisplayState| {
+             json!({"type": "stream_resolution", "width": d.width, "height": d.height, "displayId": did}).to_string()
+         };
+-        let (owners, clients) = {
++        let (owners, clients, pages) = {
+             let reg = self.reg.lock();
+-            (reg.owners.clone(), reg.snapshot())
++            (reg.owners.clone(), reg.snapshot(), reg.pages.clone())
+         };
+         let (per_socket, primary) = {
+             let st = self.st.lock();
+             let mut per_socket = std::collections::HashMap::new();
+             for (did, d) in &st.displays {
+-                if d.width > 0
+-                    && d.height > 0
+-                    && let Some(owner) = owners.get(did)
+-                {
+-                    per_socket.insert(*owner, message_for(did, d));
++                if d.width > 0 && d.height > 0 {
++                    if let Some(owner) = owners.get(did) {
++                        per_socket.insert(*owner, message_for(did, d));
++                    }
++                    if let Some(shared) = pages.get(did) {
++                        for (client, _) in shared {
++                            per_socket.insert(*client, message_for(did, d));
++                        }
++                    }
+                 }
+             }
+             let primary = st
+@@ -1951,16 +2047,21 @@ impl WsService {
+             json!({"type": "server_settings", "displayId": did, "settings": self.settings_payload_for_display(did)})
+                 .to_string()
+         };
+-        let (owners, clients) = {
++        let (owners, clients, pages) = {
+             let reg = self.reg.lock();
+-            (reg.owners.clone(), reg.snapshot())
++            (reg.owners.clone(), reg.snapshot(), reg.pages.clone())
+         };
+         let primary = message_for(PRIMARY_DISPLAY);
+-        let per_owner: std::collections::HashMap<ClientId, String> = owners
++        let mut per_owner: std::collections::HashMap<ClientId, String> = owners
+             .iter()
+             .filter(|(d, _)| d.as_str() != PRIMARY_DISPLAY)
+             .map(|(d, c)| (*c, message_for(d)))
+             .collect();
++        for (display, shared) in &pages {
++            for (client, _) in shared {
++                per_owner.insert(*client, message_for(display));
++            }
++        }
+         debug!(target: "ws", "Re-announcing live server settings after the '{display_id}' capture restart to {} client(s).", clients.len());
+         for client in clients {
+             let message = per_owner.get(&client.id).unwrap_or(&primary);
+@@ -2001,14 +2102,9 @@ impl WsService {
+             !s.wayland_host_display().trim().is_empty()
+         };
+         if host {
+-            return match self.st.lock().host_output_capacity {
+-                Some(capacity) if capacity >= 2 => (true, String::new()),
+-                Some(capacity) if capacity >= 0 => (
+-                    false,
+-                    "The host compositor has a single output, so a second display has nothing to capture.".into(),
+-                ),
+-                _ => (false, "The host compositor's outputs are not known yet.".into()),
+-            };
++            // The guest compositor creates and sizes an output for a window before the
++            // page asks for it; the host output count is a stale snapshot, not a limit.
++            return (true, String::new());
+         }
+         if self.input().is_none() {
+             return (false, "The input system is not up yet.".into());
+@@ -2016,6 +2112,33 @@ impl WsService {
+         self.deps.display.session_screen_capability()
+     }
+ 
++    /// Whether this session can attach `display_id`: the global second-screen answer, then,
++    /// under a host compositor, that a numbered display fits the host's output capacity
++    /// (`display2` needs 2 outputs, `display3` 3, and so on). Non-host backends keep their own
++    /// display names, which their capability probe already judged.
++    pub(crate) fn display_availability(&self, display_id: &str) -> (bool, String) {
++        let (available, reason) = self.second_screen_availability();
++        if !available {
++            return (false, reason);
++        }
++        if display_id == PRIMARY_DISPLAY {
++            return (true, String::new());
++        }
++        if !Self::is_wayland() || settings().wayland_host_display().trim().is_empty() {
++            return (true, String::new());
++        }
++        let Some(n) = crate::display::display_number(display_id) else {
++            return (
++                false,
++                format!(
++                    "'{display_id}' is not a numbered display; use primary or displayN (N >= 2)."
++                ),
++            );
++        };
++        let _ = n;
++        (true, String::new())
++    }
++
+     /// Re-read what bounds a second display on this backend; whether the answer changed.
+     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
+         if !Self::is_wayland() {
+@@ -3458,19 +3581,24 @@ impl WsService {
+                 .max((kbps as f64 * 125.0 * VIDEO_RELAY_BUDGET_SECONDS) as usize);
+             let owner = reg.owners.get(display_id).copied();
+             let mut keep: Vec<ClientId> = if display_id == PRIMARY_DISPLAY {
+-                let secondary = reg.secondary_owners();
++                let secondary = reg.secondary_clients();
+                 reg.clients
+                     .keys()
+                     .copied()
+                     .filter(|c| !secondary.contains(c) && !reg.video_paused.contains(c))
+                     .collect()
+             } else {
+-                owner
++                let mut pages: Vec<ClientId> = owner.into_iter().collect();
++                if let Some(shared) = reg.pages.get(display_id) {
++                    pages.extend(shared.iter().map(|(c, _)| *c));
++                }
++                pages
+                     .into_iter()
+-                    .filter(|o| reg.clients.contains_key(o))
++                    .filter(|c| reg.clients.contains_key(c) && !reg.video_paused.contains(c))
+                     .collect()
+             };
+             keep.sort_unstable();
++            keep.dedup();
+             for id in &keep {
+                 if Some(*id) == owner && !open {
+                     gated_relay = group.get(id).cloned();
+@@ -4419,43 +4547,55 @@ impl WsService {
+     /// Each display's size is marked laid out (`DisplayState::laid_out`).
+     fn compute_layouts(&self) -> Option<(Layouts, i32, i32, f64)> {
+         let mut st = self.st.lock();
+-        let primary = st.displays.get(PRIMARY_DISPLAY);
+-        let secondary = st
++        let Some(primary) = st.displays.get(PRIMARY_DISPLAY) else {
++            return None;
++        };
++        let (p_w, p_h) = (primary.width, primary.height);
++        if p_w <= 0 || p_h <= 0 {
++            return None;
++        }
++        let mut secondaries: Vec<(String, i32, i32, String)> = st
+             .displays
+             .iter()
+-            .find(|(d, _)| d.as_str() != PRIMARY_DISPLAY);
++            .filter(|(d, s)| d.as_str() != PRIMARY_DISPLAY && s.width > 0 && s.height > 0)
++            .map(|(d, s)| (d.clone(), s.width, s.height, s.position.clone()))
++            .collect();
++        secondaries.sort_by_key(|(d, ..)| (wayland_output_id(Some(d)), d.clone()));
+         let mut layouts = Layouts::new();
+         let (mut total_w, mut total_h) = (0, 0);
+-        match (primary, secondary) {
+-            (Some(p), None) if p.width > 0 && p.height > 0 => {
+-                layouts.insert(
+-                    PRIMARY_DISPLAY.to_string(),
+-                    Layout::new(0, 0, p.width, p.height),
+-                );
+-                (total_w, total_h) = (p.width, p.height);
+-            }
+-            (Some(p), Some((secondary_id, s))) => {
+-                let mut position = s.position.as_str();
+-                if !["right", "left", "up", "down"].contains(&position) {
+-                    warn!(target: "ws", "Invalid display position '{position}'; falling back to 'right'.");
+-                    position = "right";
+-                }
+-                // Auto-resize feedback guard, shared with the WebRTC layout engine.
+-                let previous = (!st.layouts.is_empty()).then_some(&st.layouts);
+-                let (pw, ph) = clamp_primary_feedback((p.width, p.height), previous, position);
+-                if pw > 0 && ph > 0 && s.width > 0 && s.height > 0 {
+-                    let (computed, w, h) =
+-                        compute_dual_layout((pw, ph), (s.width, s.height), position);
+-                    if let (Some(pl), Some(sl)) =
+-                        (computed.get(PRIMARY_DISPLAY), computed.get("secondary"))
+-                    {
+-                        layouts.insert(PRIMARY_DISPLAY.to_string(), *pl);
+-                        layouts.insert(secondary_id.clone(), *sl);
+-                        (total_w, total_h) = (w, h);
++        if secondaries.is_empty() {
++            layouts.insert(PRIMARY_DISPLAY.to_string(), Layout::new(0, 0, p_w, p_h));
++            (total_w, total_h) = (p_w, p_h);
++        } else {
++            // The first secondary keeps the established dual-layout placement (which side it
++            // asks for); every further display continues the row to its right, in display-id
++            // order, so each page keeps its own size and no rectangles overlap.
++            let (secondary_id, s_w, s_h, s_position) = secondaries.remove(0);
++            let mut position = s_position.as_str();
++            if !["right", "left", "up", "down"].contains(&position) {
++                warn!(target: "ws", "Invalid display position '{position}'; falling back to 'right'.");
++                position = "right";
++            }
++            // Auto-resize feedback guard, shared with the WebRTC layout engine.
++            let previous = (!st.layouts.is_empty()).then_some(&st.layouts);
++            let (pw, ph) = clamp_primary_feedback((p_w, p_h), previous, position);
++            if pw > 0 && ph > 0 {
++                let (computed, w, h) = compute_dual_layout((pw, ph), (s_w, s_h), position);
++                if let (Some(pl), Some(sl)) =
++                    (computed.get(PRIMARY_DISPLAY), computed.get("secondary"))
++                {
++                    layouts.insert(PRIMARY_DISPLAY.to_string(), *pl);
++                    layouts.insert(secondary_id, *sl);
++                    total_h = h;
++                    let mut right = w;
++                    for (display_id, width, height, _) in secondaries {
++                        layouts.insert(display_id, Layout::new(right, 0, width, height));
++                        right += width;
++                        total_h = total_h.max(height);
+                     }
++                    total_w = right;
+                 }
+             }
+-            _ => {}
+         }
+         if total_w == 0 || total_h == 0 {
+             return None;
+@@ -5368,7 +5508,7 @@ impl RelayHost for WsService {
+ impl AudioTargets for WsService {
+     fn audio_targets(&self) -> Vec<Arc<Client>> {
+         let reg = self.reg.lock();
+-        let secondary = reg.secondary_owners();
++        let secondary = reg.secondary_clients();
+         reg.clients
+             .values()
+             .filter(|c| !secondary.contains(&c.id) && reg.hears_audio(c.id))
+@@ -5385,7 +5525,7 @@ impl AudioTargets for WsService {
+ impl DemandTransport for WsService {
+     fn capture_candidates(&self) -> Vec<String> {
+         let reg = self.reg.lock();
+-        let secondary = reg.secondary_owners();
++        let secondary = reg.secondary_clients();
+         reg.clients
+             .values()
+             .filter(|c| !secondary.contains(&c.id) && !c.is_viewer())
+diff --git a/crates/selkies/src/ws/server_tests.rs b/crates/selkies/src/ws/server_tests.rs
+index b60753c..c2e0cb0 100644
+--- a/crates/selkies/src/ws/server_tests.rs
++++ b/crates/selkies/src/ws/server_tests.rs
+@@ -2704,7 +2704,7 @@ async fn a_second_display_extends_the_layout() {
+ }
+ 
+ #[tokio::test]
+-async fn a_new_secondary_deactivates_the_old_one() {
++async fn adding_a_secondary_leaves_the_other_secondaries_running() {
+     let rig = Rig::new();
+     let _owner = rig.owner("a").await;
+     settle().await;
+@@ -2714,9 +2714,42 @@ async fn a_new_secondary_deactivates_the_old_one() {
+     let mut other = rig.controller().await;
+     other.say(&secondary_settings("display3", "right")).await;
+     settle().await;
+-    assert!(first.has("VIDEO_STOPPED").await);
+-    assert!(!rig.captures.of("display2").unwrap().is_capturing_now());
+-    assert!(!rig.service.st.lock().displays["display2"].video_active);
++    assert!(
++        !first.has("VIDEO_STOPPED").await,
++        "a new secondary never stops an older one"
++    );
++    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
++    assert!(rig.service.st.lock().displays["display2"].video_active);
++    assert!(rig.captures.of("display3").unwrap().is_capturing_now());
++    let second = rig.layout("display2").unwrap();
++    let third = rig.layout("display3").unwrap();
++    assert_eq!((second.x, second.w), (1280, 800));
++    assert_eq!((third.x, third.w), (2080, 800), "the row continues right");
++    assert_eq!(
++        rig.service.display_config_payload()["displays"],
++        json!(["primary", "display2", "display3"])
++    );
++
++    // A reconnect to display3 replaces only display3's owner.
++    let mut again = rig.controller().await;
++    again.say(&secondary_settings("display3", "right")).await;
++    settle().await;
++    assert!(
++        other
++            .has("KILL a new display3 client connected connection killed")
++            .await
++    );
++    assert!(
++        !first
++            .has("KILL a new display2 client connected connection killed")
++            .await,
++        "display2's socket is untouched"
++    );
++    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
++    assert_eq!(
++        rig.service.reg.lock().owners.get("display3").copied(),
++        Some(again.id())
++    );
+ }
+ 
+ #[tokio::test]
+diff --git a/crates/selkies/src/ws/state.rs b/crates/selkies/src/ws/state.rs
+index 82bfcb3..b61e63c 100644
+--- a/crates/selkies/src/ws/state.rs
++++ b/crates/selkies/src/ws/state.rs
+@@ -414,6 +414,8 @@ pub struct Registry {
+     pub links: HashMap<DisplayId, Arc<Mutex<DisplayLink>>>,
+     /// Controllers beside the primary's owner, oldest first, with their tab.
+     pub co_controllers: Vec<(ClientId, Option<String>)>,
++    /// Controllers sharing a secondary display it does not own, oldest first, with their tab.
++    pub pages: HashMap<DisplayId, Vec<(ClientId, Option<String>)>>,
+     /// Sockets that sent `STOP_VIDEO`: out of the primary's fan-out until `START_VIDEO`.
+     pub video_paused: HashSet<ClientId>,
+     /// Paused sockets with a deferred rejoin pending, which count as consumers.
+@@ -459,6 +461,31 @@ impl Registry {
+         self.co_controllers.iter().any(|(c, _)| *c == client)
+     }
+ 
++    /// Whether `client` shares `display_id` without owning it.
++    pub fn is_page(&self, display_id: &str, client: ClientId) -> bool {
++        self.pages
++            .get(display_id)
++            .is_some_and(|pages| pages.iter().any(|(c, _)| *c == client))
++    }
++
++    /// Whether `client` shares any display without owning it.
++    pub fn is_page_anywhere(&self, client: ClientId) -> bool {
++        self.pages
++            .values()
++            .any(|pages| pages.iter().any(|(c, _)| *c == client))
++    }
++
++    /// The sockets a secondary display shows: its owner plus every page sharing it.
++    pub fn secondary_clients(&self) -> HashSet<ClientId> {
++        let mut clients = self.secondary_owners();
++        for (display, pages) in &self.pages {
++            if display.as_str() != PRIMARY_DISPLAY {
++                clients.extend(pages.iter().map(|(c, _)| *c));
++            }
++        }
++        clients
++    }
++
+     pub fn owns(&self, client: ClientId, display_id: &str) -> bool {
+         self.owners.get(display_id) == Some(&client)
+     }
+@@ -475,7 +502,7 @@ impl Registry {
+ 
+     /// Sockets the audio fan-out serves, minus `exclude`.
+     pub fn audio_listeners(&self, exclude: Option<ClientId>) -> Vec<ClientId> {
+-        let secondary = self.secondary_owners();
++        let secondary = self.secondary_clients();
+         self.clients
+             .keys()
+             .copied()
+@@ -487,7 +514,7 @@ impl Registry {
+     /// and the paused, a paused one with a rejoin pending counting as active, since it keeps
+     /// the capture alive under a waking viewer.
+     pub fn active_primary_consumers(&self, exclude: Option<ClientId>) -> Vec<ClientId> {
+-        let secondary = self.secondary_owners();
++        let secondary = self.secondary_clients();
+         self.clients
+             .keys()
+             .copied()
+diff --git a/web/selkies-dashboard/src/main.tsx b/web/selkies-dashboard/src/main.tsx
+index 9256c78..96b5ce4 100644
+--- a/web/selkies-dashboard/src/main.tsx
++++ b/web/selkies-dashboard/src/main.tsx
+@@ -58,7 +58,9 @@ async function detectInitialMode(): Promise<void> {
+     if (!resp.ok) throw new Error(`Failed to fetch initial mode, status: ${resp.status}`);
+     const data = fields(await resp.json());
+     const mode = stringOr(data.current_mode);
+-    if (mode) window.__SELKIES_STREAMING_MODE__ = mode;
++    // With both transports serving, the server has no single active mode: each
++    // page's stored choice (WebRTC or its WebSockets fallback) decides.
++    if (mode && data.concurrent !== true) window.__SELKIES_STREAMING_MODE__ = mode;
+     if (data.enable_dual_mode !== undefined) window.__SELKIES_DUAL_MODE__ = !!data.enable_dual_mode;
+     if (typeof data.ui_layout === 'string') window.__SELKIES_UI_LAYOUT__ = data.ui_layout;
+     if (Array.isArray(data.ui_layout_allowed)) {
+diff --git a/web/selkies-dashboard/src/utils.ts b/web/selkies-dashboard/src/utils.ts
+index 9443b95..343aed8 100644
+--- a/web/selkies-dashboard/src/utils.ts
++++ b/web/selkies-dashboard/src/utils.ts
+@@ -9,8 +9,8 @@
+  *
+  * Storage keys: every localStorage key is prefixed with the storage namespace
+  * the streaming cores derive from the page URL (`lib/util.ts`), and the
+- * per-display settings gain a `_display2` suffix on the secondary display,
+- * selected by the `#display2` URL hash. The route prefix is the cores'
++ * per-display settings gain a `_displayN` suffix on a secondary display,
++ * selected by the `#displayN` URL hash. The route prefix is the cores'
+  * derivation too, so the dashboard and both cores agree on all of them.
+  *
+  * Core state cache: the core broadcasts `serverSettings` once per connection
+@@ -23,7 +23,7 @@
+  */
+ 
+ import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop } from "../../selkies-web-core/lib/util.ts";
+-import { urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
++import { parseDisplayKeyword, urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
+ import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
+ import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
+ import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
+@@ -33,7 +33,7 @@ export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
+ /**
+  * Union of both streaming cores' `PER_DISPLAY_SETTINGS` lists so the
+  * dashboard and whichever core is running agree on which keys get the
+- * `_display2` suffix. The websockets core alone owns `jpeg_quality` and
++ * `_displayN` suffix. The websockets core alone owns `jpeg_quality` and
+  * `paint_over_jpeg_quality` (jpeg is websockets framing); a key the running
+  * core ignores is inert, while a missing one would make the secondary display
+  * write the primary's key.
+@@ -48,9 +48,11 @@ const PER_DISPLAY_SETTINGS = [
+ ];
+ 
+ const urlHash = typeof window !== 'undefined' ? urlFragmentKeyword() : '';
+-/** Which display this page is, from the `#display2` URL hash. */
+-export const displayId = urlHash.startsWith('#display2') ? 'display2' : 'primary';
+-export const isSecondaryDisplay = displayId === 'display2';
++/** Which display this page is, from the `#displayN` URL hash (`display2`, `display3`, ...). */
++const parsedDisplay = parseDisplayKeyword(urlHash);
++export const displayId = parsedDisplay ? parsedDisplay.displayId : 'primary';
++/** Whether this page is a secondary display: any `displayN`, not only `display2`. */
++export const isSecondaryDisplay = displayId !== 'primary';
+ 
+ /**
+  * Viewer-designated URL modes, known before the server answers with a role.
+@@ -65,8 +67,8 @@ const storageAppName = getStorageAppName();
+ /** The localStorage key for a setting on this display. */
+ export function getPrefixedKey(key: string): string {
+   const prefixedKey = `${storageAppName}_${key}`;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
+-    return `${prefixedKey}_display2`;
++  if (isSecondaryDisplay && PER_DISPLAY_SETTINGS.includes(key)) {
++    return `${prefixedKey}_${displayId}`;
+   }
+   return prefixedKey;
+ }
+diff --git a/web/selkies-web-core/lib/page-url.ts b/web/selkies-web-core/lib/page-url.ts
+index f79ed16..5a1edcf 100644
+--- a/web/selkies-web-core/lib/page-url.ts
++++ b/web/selkies-web-core/lib/page-url.ts
+@@ -60,6 +60,36 @@ export function urlFragmentKeyword(): string {
+   return readUrlFragment().keyword;
+ }
+ 
++/** A secondary display's requested side, `right` when the keyword names none. */
++export type DisplayPosition = 'left' | 'right' | 'up' | 'down';
++
++/** The display a page keyword names: `primary` for anything but a numbered display. */
++export interface DisplayKeyword {
++  /** `primary`, or `displayN` for N >= 2. */
++  displayId: string;
++  /** Where a secondary asks to be placed; `right` when the keyword names no side. */
++  position: DisplayPosition;
++}
++
++/**
++ * Reads a display keyword (`#display2`, `#display3-left`, `#display4-right`) as the
++ * display it names. The hash holds the first item alone (the token rides beside it,
++ * which `readUrlFragment` has already split off), so every page of a session reads
++ * the same display from it.
++ * @param keyword The keyword with its `#`, as `urlFragmentKeyword` returns it.
++ * @returns The display and its requested side, or null when the keyword names none.
++ */
++export function parseDisplayKeyword(keyword: string): DisplayKeyword | null {
++  const match = /^#display(\d+)(?:-(left|right|up|down))?$/.exec(keyword);
++  if (!match) return null;
++  const number = Number(match[1]);
++  if (!Number.isSafeInteger(number) || number < 2) return null;
++  return {
++    displayId: `display${number}`,
++    position: (match[2] as DisplayPosition | undefined) || 'right',
++  };
++}
++
+ /**
+  * The fragment for another page of this session, such as the second display's
+  * window: the keyword, then the page's token when it came in the fragment. A
+diff --git a/web/selkies-web-core/selkies-wr-core.ts b/web/selkies-web-core/selkies-wr-core.ts
+index 2960605..1a21a82 100644
+--- a/web/selkies-web-core/selkies-wr-core.ts
++++ b/web/selkies-web-core/selkies-wr-core.ts
+@@ -96,7 +96,7 @@ import { detectKeyboardLayout } from './lib/keyboard-layout.ts';
+ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
+ import { installAuthGuard } from './lib/auth-guard.ts';
+ import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
+-import { urlFragmentKeyword } from './lib/page-url.ts';
++import { parseDisplayKeyword, urlFragmentKeyword } from './lib/page-url.ts';
+ import { titleFromSettings } from './lib/page-title.ts';
+ import { storageKeyForServerKey, resolveSpec, resolveBoolean, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC } from './lib/conditional-settings.ts';
+ import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isMacDesktop, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
+@@ -636,11 +636,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 	};
+ 
+ 	/**
+-	 * Settings that get a `_display2` suffix on the second-display page, so the
+-	 * two displays' picks never share a key; must match the dashboards'
++	 * Settings that get a `_displayN` suffix on a secondary display's page, so
++	 * every display's picks never share a key; must match the dashboards'
+ 	 * `getPrefixedKey` and the WebSocket core.
+ 	 */
+-	const storageDisplayId = urlFragmentKeyword().startsWith('#display2') ? 'display2' : 'primary';
++	const parsedDisplay = parseDisplayKeyword(urlFragmentKeyword());
++	const storageDisplayId = parsedDisplay ? parsedDisplay.displayId : 'primary';
++	/** Whether this page is a secondary display (`display2`, `display3`, ...). */
++	const isSecondaryDisplayPage = storageDisplayId !== 'primary';
+ 	/** Display rectangles (+ per-page scale) from the last display-config update. */
+ 	let latestDisplayLayouts: DisplayLayouts | null = null;
+ 	/** Whether the server runs on Wayland, as the last display-config update named it. */
+@@ -684,7 +687,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 	];
+ 	const storageKeyFor = (key: string): string => {
+ 		const prefixedKey = `${storageAppName}_${key}`;
+-		if (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++		if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+ 			return `${prefixedKey}_${storageDisplayId}`;
+ 		}
+ 		return prefixedKey;
+@@ -764,8 +767,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 	 */
+ 	function applyEffectiveCursorSetting(): void {
+ 		const userPreference = useBrowserCursors;
+-		const isDisplay2 = urlFragmentKeyword().startsWith('#display2');
+-		const isMultiMonitorActive = (isDisplay2 || isSecondaryDisplayConnected);
++		const isMultiMonitorActive = (isSecondaryDisplayPage || isSecondaryDisplayConnected);
+ 		const finalSetting = isMultiMonitorActive ? true : userPreference;
+ 		if (input && typeof input.setUseBrowserCursors === 'function') {
+ 			console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
+@@ -1467,10 +1469,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 			if (Object.hasOwnProperty.call(localStorage, key) && key.startsWith(settingsPrefix)) {
+ 				const unprefixedKey = key.substring(settingsPrefix.length);
+ 				let baseKey = unprefixedKey;
+-				if (unprefixedKey.endsWith('_display2')) {
+-					if (storageDisplayId !== 'display2') continue;
+-					baseKey = unprefixedKey.slice(0, -'_display2'.length);
+-				} else if (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(unprefixedKey)) {
++				const suffixed = /^(.*)_(display\d+)$/.exec(unprefixedKey);
++				if (suffixed) {
++					if (suffixed[2] !== storageDisplayId) continue;
++					baseKey = suffixed[1];
++				} else if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(unprefixedKey)) {
+ 					continue;
+ 				}
+ 				if (knownSettings.includes(baseKey)) {
+@@ -1801,7 +1804,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 		if (window.manualResolution) {
+ 			return;
+ 		}
+-		if (window.enable_resize === false && storageDisplayId !== 'display2') {
++		if (window.enable_resize === false && !isSecondaryDisplayPage) {
+ 			return;
+ 		}
+ 		windowResolution = input!.getWindowResolution();
+@@ -1866,14 +1869,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 		if (window.manualResolution && manualWidth && manualHeight) {
+ 			console.log(`Applying manual resolution: ${manualWidth}x${manualHeight}`);
+ 			applyManualStyle(manualWidth, manualHeight, scaleLocal);
+-			if (urlFragmentKeyword().startsWith('#display2')) {
++			if (isSecondaryDisplayPage) {
+ 				sendResolutionToServer(manualWidth, manualHeight);
+ 			}
+ 		} else {
+ 			console.log("Applying window resolution");
+ 			const currentWindowRes = input!.getWindowResolution();
+ 			resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
+-			if (window.enable_resize !== false || storageDisplayId === 'display2') {
++			if (window.enable_resize !== false || isSecondaryDisplayPage) {
+ 				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
+ 			}
+ 			enableAutoResize();
+@@ -2041,7 +2044,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 				break;
+ 			case "setManualResolution": {
+ 				if (isSharedMode) { break; }
+-				if (window.enable_resize === false && storageDisplayId !== 'display2') {
++				if (window.enable_resize === false && !isSecondaryDisplayPage) {
+ 					console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
+ 					break;
+ 				}
+@@ -2090,7 +2093,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 							sendResolutionToServer(manualWidth, manualHeight);
+ 							applyManualStyle(manualWidth, manualHeight, scaleLocal);
+ 						} else if (!isSharedMode && input &&
+-							(window.enable_resize !== false || storageDisplayId === 'display2')) {
++							(window.enable_resize !== false || isSecondaryDisplayPage)) {
+ 							// A pinned primary keeps its resolution; secondaries stay allowed.
+ 							const currentWindowRes = input.getWindowResolution();
+ 							const autoWidth = alignResolution(currentWindowRes[0]);
+@@ -2520,7 +2523,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 			if (window.manualResolution && manualWidth != null && manualHeight != null) {
+ 				sendResolutionToServer(manualWidth, manualHeight);
+ 			} else if (!isSharedMode && input &&
+-				(window.enable_resize !== false || storageDisplayId === 'display2')) {
++				(window.enable_resize !== false || isSecondaryDisplayPage)) {
+ 				const currentWindowRes = input.getWindowResolution();
+ 				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
+ 			}
+@@ -3187,12 +3190,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 			// Applies to every page, viewers included.
+ 			document.addEventListener('visibilitychange', handleVisibilityChange);
+ 
+-			const displayId = hash.startsWith('#display2') ? 'display2' : 'primary';
+-			let displayPosition = 'right';
+-			if (displayId === 'display2') {
+-				const posMatch = hash.match(/^#display2-(right|left|up|down)/);
+-				if (posMatch) displayPosition = posMatch[1];
+-			}
++			const displayId = storageDisplayId;
++			let displayPosition = parsedDisplay ? parsedDisplay.position : 'right';
+ 			latestDisplayLayouts = null;
+ 
+ 			var pathname = getRoutePrefix() + "/";
+@@ -3214,7 +3213,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 			// And the size its first resize will ask for, which a primary's capture starts at
+ 			// (`loadLastSessionSettings`); none where that resize is not sent.
+ 			signaling.pageSize = (): [number, number] | null => {
+-				if (isSharedMode || window.manualResolution || storageDisplayId === 'display2' || !input) return null;
++				if (isSharedMode || window.manualResolution || isSecondaryDisplayPage || !input) return null;
+ 				const windowRes = input.getWindowResolution();
+ 				const [width, height] = streamResolution(windowRes[0], windowRes[1]);
+ 				return [width, height];
+@@ -3610,7 +3609,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 			webrtc.onccrate = (kbps: number): void => rememberCcStart(storageDisplayId, kbps);
+ 			webrtc.onprintdocument = (doc: PrintDocument): void => {
+ 				// A second display page is the same browser as the primary one.
+-				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) printJobs.announce(doc.name, doc.size_bytes);
++				if (printJobs && !isSecondaryDisplayPage) printJobs.announce(doc.name, doc.size_bytes);
+ 			};
+ 			webrtc.onsystemaction = (action: string): void => {
+ 				if (action.startsWith('rumble,')) {
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index f45441f..f240b2b 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -137,7 +137,7 @@ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
+ import { installAuthGuard } from './lib/auth-guard.ts';
+ import { workersBlocked } from './lib/worker-block.ts';
+ import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
+-import { urlFragmentKeyword } from './lib/page-url.ts';
++import { parseDisplayKeyword, urlFragmentKeyword } from './lib/page-url.ts';
+ import { titleFromSettings } from './lib/page-title.ts';
+ import { storageKeyForServerKey, resolveSpec, resolveBoolean, isEncoderBackends, tenBitStream, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC } from './lib/conditional-settings.ts';
+ import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
+@@ -871,7 +871,7 @@ let use_browser_cursors = true;
+  */
+ function applyEffectiveCursorSetting(): void {
+     const userPreference = use_browser_cursors;
+-    const isMultiMonitorActive = (displayId === 'display2' || (displayId === 'primary' && isSecondaryDisplayConnected));
++    const isMultiMonitorActive = (isSecondaryDisplayPage || (displayId === 'primary' && isSecondaryDisplayConnected));
+     const finalSetting = isMultiMonitorActive ? true : userPreference;
+     if (window.webrtcInput && typeof window.webrtcInput.setUseBrowserCursors === 'function') {
+         console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
+@@ -1049,23 +1049,24 @@ const urlParams = new URLSearchParams(window.location.search);
+ const authToken = getSessionToken();
+ 
+ /**
+- * The page hash's keyword selects the role: `#display2[-position]` is the
++ * The page hash's keyword selects the role: `#displayN[-position]` (N >= 2) is a
+  * secondary display in every auth mode (a token-authenticated page that
+  * connected as `primary` would supersede the page already holding it), and
+  * without a token `#shared` and `#player2` to `#player4` are the shared-viewer
+  * roles. A session token riding the hash beside it is not part of the keyword.
+  */
+ const hash = urlFragmentKeyword();
+-if (hash.startsWith('#display2')) {
+-    displayId = 'display2';
+-    const parts = hash.split('-');
+-    if (parts.length > 1) {
+-        const position = parts[1];
+-        if (['left', 'right', 'up', 'down'].includes(position)) {
+-            displayPosition = position;
+-        }
+-    }
++const displayKeyword = parseDisplayKeyword(hash);
++if (displayKeyword) {
++    displayId = displayKeyword.displayId;
++    displayPosition = displayKeyword.position;
+ }
++/**
++ * Whether this page is a secondary display (`display2`, `display3`, ...). Every
++ * non-primary display gets its own per-display storage and its own resize/role
++ * behavior, not only the original `display2`.
++ */
++const isSecondaryDisplayPage = displayId !== 'primary';
+ 
+ if (authToken) {
+     isTokenAuthMode = true;
+@@ -1103,7 +1104,7 @@ let serverCommandEnabled = true;
+ if (isSharedMode) {
+   console.log(`Client is running in ${detectedSharedModeType} mode.`);
+ }
+-if (displayId === 'display2') {
++if (isSecondaryDisplayPage) {
+     console.log("Client is running in Secondary Display mode.");
+ }
+ window.onload = (): void => {
+@@ -1598,7 +1599,7 @@ let rateControlMode = 'cbr';
+ const getIntParam = <D extends number | null>(key: string, default_value: D): number | D => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   const value = window.localStorage.getItem(finalKey);
+@@ -1608,7 +1609,7 @@ const getIntParam = <D extends number | null>(key: string, default_value: D): nu
+ const getFloatParam = <D>(key: string, default_value: D): number | D => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   const value = window.localStorage.getItem(finalKey);
+@@ -1619,7 +1620,7 @@ const getFloatParam = <D>(key: string, default_value: D): number | D => {
+ const setIntParam = (key: string, value: number | string | null | undefined): void => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   if (value === null || value === undefined) {
+@@ -1631,14 +1632,14 @@ const setIntParam = (key: string, value: number | string | null | undefined): vo
+ /** The localStorage key a setting is stored under, display suffix included. */
+ const prefixedStorageKey = (key: string): string => {
+   const prefixedKey = `${storageAppName}_${key}`;
+-  return (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
++  return (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key))
+     ? `${prefixedKey}_${displayId}` : prefixedKey;
+ };
+ /** Reads a boolean setting stored as `'true'`/`'false'`. */
+ const getBoolParam = <D>(key: string, default_value: D): boolean | D => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   const v = window.localStorage.getItem(finalKey);
+@@ -1651,7 +1652,7 @@ const getBoolParam = <D>(key: string, default_value: D): boolean | D => {
+ const setBoolParam = (key: string, value: boolean | string | null | undefined): void => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   if (value === null || value === undefined) {
+@@ -1664,7 +1665,7 @@ const setBoolParam = (key: string, value: boolean | string | null | undefined):
+ const getStringParam = <D>(key: string, default_value: D): string | D => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   const value = window.localStorage.getItem(finalKey);
+@@ -1674,7 +1675,7 @@ const getStringParam = <D>(key: string, default_value: D): string | D => {
+ const setStringParam = (key: string, value: string | number | null | undefined): void => {
+   const prefixedKey = `${storageAppName}_${key}`;
+   let finalKey = prefixedKey;
+-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++  if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+     finalKey = `${prefixedKey}_${displayId}`;
+   }
+   if (value === null || value === undefined) {
+@@ -1848,7 +1849,7 @@ function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEn
+ 
+   const storageKeyFor = (key: string): string => {
+     const prefixedKey = `${storageAppName}_${key}`;
+-    return (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
++    return (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key))
+       ? `${prefixedKey}_${displayId}` : prefixedKey;
+   };
+ 
+@@ -3941,7 +3942,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
+     reportedStreamDensity = dpr;
+     const storedKey = (key: string): string => {
+         let finalKey = `${storageAppName}_${key}`;
+-        if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
++        if (isSecondaryDisplayPage && PER_DISPLAY_SETTINGS.includes(key)) {
+             finalKey = `${finalKey}_${displayId}`;
+         }
+         return finalKey;
+@@ -4001,7 +4002,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
+     const ccStart = recalledCcStart(displayId);
+     if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
+     settingsToSend['displayScale'] = currentDisplayScale(dpr);
+-    if (displayId === 'display2') {
++    if (isSecondaryDisplayPage) {
+         settingsToSend['displayPosition'] = displayPosition;
+     }
+     settingsToSend['audioRedundancy'] = true;
+@@ -5177,7 +5178,7 @@ const initializeInput = (): void => {
+       console.log("handleResizeUI: Auto-resize skipped, manual resolution mode is active.");
+       return;
+     }
+-    if (window.enable_resize === false && displayId !== 'display2') {
++    if (window.enable_resize === false && !isSecondaryDisplayPage) {
+       console.log("handleResizeUI: Auto-resize skipped, dynamic resizing is disabled.");
+       return;
+     }
+@@ -5563,7 +5564,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
+             sendResolutionToServer(manual_width, manual_height);
+             applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
+           } else if (!isSharedMode) {
+-            if (window.enable_resize !== false || displayId === 'display2') {
++            if (window.enable_resize !== false || isSecondaryDisplayPage) {
+               const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+               const autoWidth = alignResolution(currentWindowRes[0]);
+               const autoHeight = alignResolution(currentWindowRes[1]);
+@@ -5658,7 +5659,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
+         console.log("Shared mode: setManualResolution message ignored.");
+         break;
+       }
+-      if (window.enable_resize === false && displayId !== 'display2') {
++      if (window.enable_resize === false && !isSecondaryDisplayPage) {
+         console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
+         break;
+       }
+@@ -5706,7 +5707,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
+       setIntParam('manual_width', null);
+       setIntParam('manual_height', null);
+       setBoolParam('manual_resolution', false);
+-      if (window.enable_resize !== false || displayId === 'display2') {
++      if (window.enable_resize !== false || isSecondaryDisplayPage) {
+         const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+         const autoWidth = alignResolution(currentWindowRes[0]);
+         const autoHeight = alignResolution(currentWindowRes[1]);
+@@ -8208,7 +8209,7 @@ class WorkerWebSocket {
+       if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
+       settingsToSend['displayScale'] = currentDisplayScale(dpr);
+       reportedStreamDensity = dpr;
+-      if (displayId === 'display2') {
++      if (isSecondaryDisplayPage) {
+           settingsToSend['displayPosition'] = displayPosition;
+       }
+       settingsToSend['audioRedundancy'] = true;
+@@ -9055,7 +9056,7 @@ class WorkerWebSocket {
+             }
+           } else if (obj.type === 'print_document') {
+             // A second display page is the same browser as the primary one.
+-            if (!urlFragmentKeyword().startsWith('#display2')) printJobs.announce(obj.name, obj.size_bytes);
++            if (!isSecondaryDisplayPage) printJobs.announce(obj.name, obj.size_bytes);
+           } else if (obj.type === 'pipeline_status') {
+             let statusChanged = false;
+             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
+@@ -9275,7 +9276,7 @@ class WorkerWebSocket {
+                 }
+                 followStreamDensity();
+                 if (displayId === 'primary') {
+-                    const secondaryConnected = payload.displays!.includes('display2');
++                    const secondaryConnected = payload.displays!.some((d: string) => d !== 'primary');
+                     if (isSecondaryDisplayConnected !== secondaryConnected) {
+                         console.log(`Secondary display connection status changed to: ${secondaryConnected}`);
+                         isSecondaryDisplayConnected = secondaryConnected;
